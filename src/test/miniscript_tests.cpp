@@ -203,6 +203,8 @@ struct Satisfier : public KeyConverter {
 
     //! Which keys/timelocks/hash preimages are available.
     std::set<Challenge> supported;
+    //! Availability reported for supported hash preimages.
+    miniscript::Availability preimage_availability{miniscript::Availability::YES};
 
     //! Implement simplified CLTV logic: stack value must exactly match an entry in `supported`.
     bool CheckAfter(uint32_t value) const {
@@ -242,7 +244,7 @@ struct Satisfier : public KeyConverter {
         auto it = m.find(hash);
         if (it == m.end()) return miniscript::Availability::NO;
         preimage = it->second;
-        return miniscript::Availability::YES;
+        return preimage_availability;
     }
 
     // Functions that produce the preimage for hashes of various types.
@@ -739,6 +741,101 @@ BOOST_AUTO_TEST_CASE(fixed_tests)
     Test("thresh(2,ltv:after(1000000000),altv:after(100),a:pk(03d30199d74fb5a22d47b6e054e2f378cedacffcb89904a61d75d0dbd407143e65))", "?", "?", TESTMODE_VALID | TESTMODE_TIMELOCKMIX | TESTMODE_NONMAL); // thresh with k = 2
     // This is actually non-malleable in practice, but we cannot detect it in type system. See above rationale
     Test("thresh(1,c:pk_k(03d30199d74fb5a22d47b6e054e2f378cedacffcb89904a61d75d0dbd407143e65),altv:after(1000000000),altv:after(100))", "?", "?", TESTMODE_VALID); // thresh with k = 1
+
+    g_testdata.reset();
+}
+
+BOOST_AUTO_TEST_CASE(thresh_unsigned_satisfactions)
+{
+    g_testdata.reset(new TestData());
+
+    // A subexpression that can be satisfied without signature, whose satisfaction (41 times 0x01)
+    // is larger than a signature: 40 nested or_i(and_v(v:X,1),0) around or_i(1,0).
+    std::string unsigned_sub{"u:1"};
+    for (int i = 0; i < 40; ++i) unsigned_sub = "utv" + unsigned_sub;
+    const std::string key_a{HexStr(g_testdata->pubkeys[0])}, key_b{HexStr(g_testdata->pubkeys[1])};
+    // The same 2-of-3 policy with the unsigned subexpression first or last.
+    const std::vector<std::string> exprs{
+        "thresh(2," + unsigned_sub + ",a:pk(" + key_a + "),a:pk(" + key_b + "))",
+        "thresh(2,pk(" + key_a + "),a:pk(" + key_b + "),a" + unsigned_sub + ")",
+    };
+
+    for (const auto ms_ctx : {miniscript::MiniscriptContext::P2WSH, miniscript::MiniscriptContext::TAPSCRIPT}) {
+        const KeyConverter converter{ms_ctx};
+        Satisfier satisfier{ms_ctx};
+        satisfier.supported.emplace(ChallengeType::PK, ChallengeNumber(g_testdata->pubkeys[0]));
+        satisfier.supported.emplace(ChallengeType::PK, ChallengeNumber(g_testdata->pubkeys[1]));
+        const TestSignatureChecker checker{satisfier};
+
+        for (const auto& ms : exprs) {
+            const auto node{miniscript::FromString(ms, converter)};
+            BOOST_REQUIRE(node);
+            BOOST_CHECK(node->IsSane());
+            const CScript script{node->ToScript(converter)};
+
+            // Satisfying both keys and dissatisfying the unsigned subexpression is malleable: a third
+            // party could swap a signature for the unsigned satisfaction. Whatever the order of the
+            // subexpressions, the satisfier must use one signature and the unsigned subexpression.
+            std::vector<std::vector<unsigned char>> stack_nonmal, stack_mal;
+            BOOST_CHECK(node->Satisfy(satisfier, stack_nonmal, /*nonmalleable=*/true) == miniscript::Availability::YES);
+            BOOST_CHECK(node->Satisfy(satisfier, stack_mal, /*nonmalleable=*/false) == miniscript::Availability::YES);
+            BOOST_CHECK(stack_nonmal == stack_mal);
+            BOOST_CHECK_EQUAL(stack_nonmal.size(), 43U);
+            BOOST_CHECK_EQUAL(std::ranges::count(stack_nonmal, std::vector<unsigned char>{0x01}), 41);
+            BOOST_CHECK_EQUAL(std::ranges::count(stack_nonmal, std::vector<unsigned char>{}), 1);
+
+            TaprootBuilder builder;
+            const CScript script_pubkey{ScriptPubKey(ms_ctx, script, builder)};
+            SatisfactionToWitness(ms_ctx, stack_nonmal, script, builder);
+            const CScriptWitness witness{stack_nonmal};
+            ScriptError serror;
+            BOOST_CHECK(VerifyScript(CScript(), script_pubkey, &witness, STANDARD_SCRIPT_VERIFY_FLAGS, checker, &serror));
+        }
+    }
+
+    for (const auto& ms : exprs) Test(ms, "?", "?", TESTMODE_VALID | TESTMODE_NONMAL | TESTMODE_NEEDSIG);
+
+    using miniscript::Availability;
+    const KeyConverter converter{miniscript::MiniscriptContext::TAPSCRIPT};
+    Satisfier satisfier{miniscript::MiniscriptContext::TAPSCRIPT};
+    satisfier.supported.emplace(ChallengeType::PK, ChallengeNumber(g_testdata->pubkeys[0]));
+    satisfier.supported.emplace(ChallengeType::PK, ChallengeNumber(g_testdata->pubkeys[1]));
+    std::vector<std::vector<unsigned char>> stack;
+
+    // The canonical dissatisfaction of a thresh with a single unsigned subexpression is still usable.
+    const auto dsat{miniscript::FromString("andor(thresh(1,u:1),0,pk(" + key_b + "))", converter)};
+    BOOST_REQUIRE(dsat);
+    BOOST_CHECK(dsat->Satisfy(satisfier, stack) == Availability::YES);
+    // Two unsigned subexpressions competing for one slot are malleable, even with a signature elsewhere.
+    const auto ambiguous{miniscript::FromString("and_v(v:pk(" + key_b + "),thresh(1,u:1,au:1))", converter)};
+    BOOST_REQUIRE(ambiguous);
+    BOOST_CHECK(ambiguous->Satisfy(satisfier, stack) == Availability::NO);
+
+    // A preimage which may become available fills a missing slot, but does not displace an available signature.
+    const auto hash{HexStr(g_testdata->sha256.front())};
+    const auto estimated{miniscript::FromString("thresh(2,utv:sha256(" + hash + "),a:pk(" + key_a + "),a:pk(" + key_b + "))", converter)};
+    BOOST_REQUIRE(estimated);
+    satisfier.preimage_availability = Availability::MAYBE;
+    satisfier.supported.emplace(ChallengeType::SHA256, ChallengeNumber(g_testdata->sha256.front()));
+    BOOST_CHECK(estimated->Satisfy(satisfier, stack) == Availability::YES);
+    satisfier.supported.erase({ChallengeType::PK, ChallengeNumber(g_testdata->pubkeys[0])});
+    BOOST_CHECK(estimated->Satisfy(satisfier, stack) == Availability::MAYBE);
+    satisfier.supported.erase({ChallengeType::SHA256, ChallengeNumber(g_testdata->sha256.front())});
+    BOOST_CHECK(estimated->Satisfy(satisfier, stack) == Availability::NO);
+
+    // If the unsigned subexpression is itself malleable, using two signatures instead is malleable too.
+    const std::string mal_thresh{"thresh(2,u:or_i(1,1),a:pk(" + key_a + "),a:pk(" + key_b + "))"};
+    const auto mal_node{miniscript::FromString(mal_thresh, converter)};
+    BOOST_REQUIRE(mal_node);
+    satisfier.supported.emplace(ChallengeType::PK, ChallengeNumber(g_testdata->pubkeys[0]));
+    BOOST_CHECK(mal_node->Satisfy(satisfier, stack) == Availability::NO);
+    // An enclosing branch may still provide a non-malleable satisfaction which may become available.
+    const std::string key_c{HexStr(g_testdata->pubkeys[2])};
+    const auto fallback{miniscript::FromString("or_i(" + mal_thresh + ",and_v(v:sha256(" + hash + "),pk(" + key_c + ")))", converter)};
+    BOOST_REQUIRE(fallback);
+    satisfier.supported.emplace(ChallengeType::PK, ChallengeNumber(g_testdata->pubkeys[2]));
+    satisfier.supported.emplace(ChallengeType::SHA256, ChallengeNumber(g_testdata->sha256.front()));
+    BOOST_CHECK(fallback->Satisfy(satisfier, stack) == Availability::MAYBE);
 
     g_testdata.reset();
 }
